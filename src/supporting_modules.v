@@ -789,17 +789,21 @@ module max30102_controller #(
             T_READ1: begin
                 eng_cmd_valid = 1'b1;
                 eng_cmd_type = CMD_READ_BYTE;
-                eng_read_ack_value = (txn_op == TXN_READ_FIFO3) ? 1'b0 : 1'b1; 
+                // FIFO3: byte 0 of 3 -> ACK (more bytes follow).
+                // Single-register read: this is the only/last byte -> NACK.
+                eng_read_ack_value = (txn_op == TXN_READ_FIFO3) ? 1'b1 : 1'b0;
             end
             T_READ2: begin
                 eng_cmd_valid = 1'b1;
                 eng_cmd_type = CMD_READ_BYTE;
-                eng_read_ack_value = 1'b0; 
+                // FIFO3: byte 1 of 3 -> ACK (one more byte follows).
+                eng_read_ack_value = 1'b1;
             end
             T_READ3: begin
                 eng_cmd_valid = 1'b1;
                 eng_cmd_type = CMD_READ_BYTE;
-                eng_read_ack_value = 1'b1; 
+                // FIFO3: byte 2 of 3 -> this is the last byte -> NACK.
+                eng_read_ack_value = 1'b0;
             end
             T_STOP: begin
                 eng_cmd_valid = 1'b1;
