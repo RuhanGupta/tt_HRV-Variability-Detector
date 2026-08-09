@@ -1,5 +1,5 @@
 module interval_tracker (
-    input sample_valid,
+    input filter_valid,
     input peak_valid, 
     input wire clk,
     input wire rst_n,
@@ -8,6 +8,18 @@ module interval_tracker (
 );
     reg have_previous_peak;
     reg [7:0] interval_counter;
+
+    // filter_valid pulses 1 cycle after the sample it's qualifying; peak_valid
+    // (registered off filter_valid inside peak_detector) pulses 1 cycle after
+    // THAT. So the tick that actually coincides with peak_valid isn't
+    // filter_valid itself -- it's filter_valid delayed by one more cycle.
+    reg filter_valid_d1;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n)
+            filter_valid_d1 <= 1'b0;
+        else
+            filter_valid_d1 <= filter_valid;
+    end
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin 
@@ -18,7 +30,7 @@ module interval_tracker (
         end
         else begin
             interval_valid <= 0; 
-            if (sample_valid) begin 
+            if (filter_valid_d1) begin 
                 interval_counter <= interval_counter + 1;
                 if (peak_valid) begin 
                     if (have_previous_peak) begin 
@@ -162,10 +174,15 @@ module alert_controller (
     output reg alert_out
 );
     parameter PERSISTENCE_LIMIT = 4; 
+    parameter ALERT_DROP_SHIFT = 2;  // 25% drop from baseline required, per spec.
+                                      // Spec explicitly calls this an experimental constant --
+                                      // override at instantiation for testing, e.g.
+                                      // alert_controller #(.ALERT_DROP_SHIFT(4), .PERSISTENCE_LIMIT(2))
+                                      // for an easier-to-trip 6.25%/2-window test config.
 
     reg [2:0] low_count;
 
-    wire [7:0] threshold = baseline_variability - (baseline_variability >> 2); // 75% of baseline
+    wire [7:0] threshold = baseline_variability - (baseline_variability >> ALERT_DROP_SHIFT);
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -184,12 +201,8 @@ module alert_controller (
                         if (low_count + 1 >= PERSISTENCE_LIMIT) begin
                             alert_out <= 1;
                         end
-                        /* 
-                        There are 3 options for managing clearing the alert_out 
-                        1. automatic, very responsive to current_variability, as soon as it gets to normal then turn it off
-                        2. automatic, low responsive to current_variability, when it activates, keep it on for 8 sec (800 cycle) after it gets to normal
-                        3. manual, it is on until reset is pressed
-                        */
+                        // alert_out clears immediately once current_variability recovers
+                        // above threshold (responsive auto-clear). Settled choice.
                     end
                 end
             end
@@ -262,13 +275,31 @@ module peak_detector #(
     parameter integer THRESHOLD_SHIFT = 2,
     parameter integer REFRACTORY_SAMPLES = 35,
     parameter integer WARMUP_SAMPLES = 200,
-    parameter integer POLARITY_INVERT = 1
+    parameter integer POLARITY_INVERT = 1,
+    parameter integer SIGNAL_FLOOR = 50,
+        // Fixed absolute floor on the envelope itself, independent of the adaptive
+        // threshold. Without this, threshold_next collapses right along with a
+        // collapsing envelope (e.g. no finger on the sensor), so tiny residual
+        // noise can repeatedly cross a near-zero threshold and masquerade as a
+        // very regular, very-low-variability "pulse" -- exactly what alert_out
+        // is designed to flag, but on fabricated data. Session 2 characterization
+        // measured real-pulse AC std ~= 252 counts; 50 is ~20% of that, same
+        // reasoning already used for AMPLITUDE_FLOOR below.
+    parameter integer AMPLITUDE_FLOOR = 50
+        // bring-up only: fixed absolute floor for mag_above_floor_dbg, independent of the
+        // adaptive envelope/threshold. Session 2 characterization measured real-pulse AC std
+        // ~= 252 counts; 50 is ~20% of that -- high enough to reject DC-filter residual/
+        // electrical noise, low enough not to mask a genuine pulse.
 )(
     input wire clk,
     input wire rst_n,
     input wire filter_valid,
     input wire signed [18:0] ac_sample,
-    output reg peak_valid
+    output reg peak_valid,
+    output wire rising_seen_dbg,        // bring-up only: mirrors rising_seen for external probing
+    output reg mag_above_floor_dbg      // bring-up only: mag vs. AMPLITUDE_FLOOR, a fixed floor
+                                         // (not envelope-relative) -- tells you directly whether
+                                         // real signal amplitude is present at all
 );
     reg [12:0] envelope;
     reg [12:0] candidate_val;
@@ -290,6 +321,7 @@ module peak_detector #(
 
     wire in_warmup = (warmup_count < WARMUP_SAMPLES[7:0]);
     wire in_refractory = (refractory_count != 0);
+    wire signal_present = (envelope > SIGNAL_FLOOR[12:0]);
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -314,7 +346,7 @@ module peak_detector #(
                 end
                 else if (!in_warmup) begin
                     if (!rising_seen) begin
-                        if (mag > threshold_next) begin
+                        if (signal_present && mag > threshold_next) begin
                             rising_seen <= 1'b1;
                             candidate_val <= mag;
                         end
@@ -332,6 +364,17 @@ module peak_detector #(
                 end
             end
         end
+    end
+
+    assign rising_seen_dbg = rising_seen;
+
+    // bring-up only: registered so the pin transitions cleanly on the sample clock
+    // rather than glitching combinationally off mag.
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n)
+            mag_above_floor_dbg <= 1'b0;
+        else if (filter_valid)
+            mag_above_floor_dbg <= (mag > AMPLITUDE_FLOOR[12:0]);
     end
 endmodule
 
@@ -608,13 +651,25 @@ module i2c_byte_engine #(
                 end
                 S_STOP_SETUP: begin
                     if (i2c_tick) begin
+                        stretch_count <= 7'd0;
                         scl_drive_low <= 1'b0; 
                         state <= S_STOP_RISE;
                     end
                 end
                 S_STOP_RISE: begin
                     if (i2c_tick) begin
-                        state <= S_STOP_SDA;
+                        if (scl_in) begin
+                            state <= S_STOP_SDA;
+                        end
+                        else if (stretch_count == SCL_STRETCH_TIMEOUT_TICKS[6:0]) begin
+                            i2c_error <= 1'b1;
+                            sda_drive_low <= 1'b0;
+                            scl_drive_low <= 1'b0;
+                            state <= S_IDLE; cmd_done <= 1'b1;
+                        end
+                        else begin
+                            stretch_count <= stretch_count + 7'd1;
+                        end
                     end
                 end
                 S_STOP_SDA: begin
@@ -635,7 +690,7 @@ module i2c_byte_engine #(
 endmodule
 
 module max30102_controller #(
-    parameter [7:0] LED1_PA_DEFAULT = 8'h24,
+    parameter [7:0] LED2_PA_DEFAULT = 8'h24,
     parameter [7:0] SPO2_CONFIG_VAL = 8'h27, 
     parameter integer FAULT_RETRY_LIMIT = 8,
     parameter integer POLL_IDLE_TICKS = 200 
@@ -670,16 +725,14 @@ module max30102_controller #(
     localparam [7:0] REG_FIFO_CONFIG = 8'h08;
     localparam [7:0] REG_MODE_CONFIG = 8'h09;
     localparam [7:0] REG_SPO2_CONFIG = 8'h0A;
-    localparam [7:0] REG_LED1_PA = 8'h0C;
+    localparam [7:0] REG_LED2_PA = 8'h0D;
     localparam [7:0] REG_SLOT21 = 8'h11;
-    localparam [7:0] REG_SLOT43 = 8'h12;
     localparam [7:0] REG_PART_ID = 8'hFF;
 
     localparam [7:0] MODE_RESET = 8'h40; 
     localparam [7:0] MODE_MULTI_LED = 8'h07; 
     localparam [7:0] FIFO_CONFIG_VAL = 8'h10; 
     localparam [7:0] SLOT_CONFIG_VAL = 8'h02; 
-    localparam [7:0] SLOT43_OFF_VAL = 8'h00;
     localparam [7:0] PART_ID_EXPECT = 8'h15;
 
     
@@ -993,8 +1046,15 @@ module max30102_controller #(
                         if (txn_done) begin
                             if (!txn_error && txn_read_reg_result == PART_ID_EXPECT)
                                 seq_state <= S_ISSUE_RESET;
-                            else
+                            else begin
+                                // A comms error already bumped fault_count above. A clean
+                                // read with the WRONG id wouldn't otherwise count toward
+                                // anything, so it would poll here forever without ever
+                                // tripping sensor_fault -- count that case too.
+                                if (!txn_error && fault_count != FAULT_RETRY_LIMIT[4:0])
+                                    fault_count <= fault_count + 5'd1;
                                 seq_state <= S_READ_PARTID; 
+                            end
                         end
                     end
 
@@ -1100,8 +1160,8 @@ module max30102_controller #(
                         if (txn_done) begin
                             if (!txn_error) begin
                                 txn_op <= TXN_WRITE_REG;
-                                txn_reg_addr <= REG_LED1_PA;
-                                txn_write_data <= LED1_PA_DEFAULT;
+                                txn_reg_addr <= REG_LED2_PA;   // IR -- the LED slot config actually selects
+                                txn_write_data <= LED2_PA_DEFAULT;
                                 txn_start <= 1'b1;
                                 seq_state <= S_WRITE_SLOT21;
                             end
@@ -1289,6 +1349,8 @@ module tt_um_fatigue_monitor (
     wire baseline_valid;
     wire variability_valid;
     wire beat_debug;
+    wire rising_seen_debug;
+    wire mag_above_floor_debug;
     wire [7:0] baseline_variability_unused;
     wire [7:0] current_variability_unused;
 
@@ -1302,7 +1364,9 @@ module tt_um_fatigue_monitor (
         .main_baseline_valid (baseline_valid),
         .main_current_variability (current_variability_unused),
         .main_variability_valid (variability_valid),
-        .beat_debug (beat_debug)
+        .beat_debug (beat_debug),
+        .rising_seen_debug (rising_seen_debug),
+        .mag_above_floor_debug (mag_above_floor_debug)
     );
 
     
@@ -1315,7 +1379,7 @@ module tt_um_fatigue_monitor (
     assign uo_out[4] = calibrating_init;
     assign uo_out[5] = sample_valid;
     assign uo_out[6] = variability_valid;
-    assign uo_out[7] = 1'b0;
+    assign uo_out[7] = rising_seen_debug; // bring-up only; tie to 0 before final TT submission
 
     
     assign uio_out[0] = 1'b0;

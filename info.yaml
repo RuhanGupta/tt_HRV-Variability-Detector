@@ -31,7 +31,7 @@ pinout:
   uo[4]: "calibrating_init"
   uo[5]: "sample_valid"
   uo[6]: "variability_valid"
-  uo[7]: ""
+  uo[7]: "rising_seen_debug (bring-up only)"
   # Bidirectional pins
   uio[0]: "I2C SDA"
   uio[1]: "I2C SCL"
